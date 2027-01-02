@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""N-gram (prompt-lookup) speculative decoding proposer."""
+"""Adaptive pure-stdlib n-gram speculative decoding proposer for MLX."""
 
 from __future__ import annotations
 
@@ -24,13 +24,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Pause lookups after repeated misses so non-repetitive requests skip scans.
-_MAX_CONSECUTIVE_MISSES = 8
-_COOLDOWN_STEPS = 8
-
 
 class NgramProposer(NoOwnKVProposer):
-    """MetalProposer backed by NgramMatcher with miss-streak throttling."""
+    """MetalProposer with disambiguated suffix matching and batch-aware width control."""
 
     def __init__(
         self,
@@ -40,13 +36,13 @@ class NgramProposer(NoOwnKVProposer):
     ) -> None:
         self._controller = controller
         self._miss_streak: dict[str, int] = {}
-        self._cooldown: dict[str, int] = {}
+        self._hit_streak: dict[str, int] = {}
         self._ngram = NgramMatcher(vllm_config)
         spec = vllm_config.speculative_config
         assert spec is not None
 
         logger.info(
-            "N-gram speculative decoding enabled "
+            "Adaptive pure-stdlib n-gram speculative decoding enabled "
             "(prompt_lookup=[%d, %d], num_speculative_tokens=%d)",
             self._ngram.min_n,
             self._ngram.max_n,
@@ -62,70 +58,111 @@ class NgramProposer(NoOwnKVProposer):
         return False
 
     def release_requests(self, req_ids: set[str]) -> None:
-        # Throttle counters survive preemption and clear only when finished.
         del req_ids
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
-        self._update_throttle(ctx)
-        drafting = [
-            (req_id, state, limit)
-            for req_id, state, limit in self._controller.draft_eligible_requests(ctx)
-            if not self._on_cooldown(req_id)
-        ]
-        if not drafting:
+        self._update_feedback(ctx)
+        max_k = ctx.num_speculative_tokens
+        if max_k <= 0:
             return None
 
-        drafts = self._ngram.propose(
-            ctx.num_speculative_tokens,
-            [state.token_ids for _, state, _ in drafting],
-        )
+        eligible = list(self._controller.draft_eligible_requests(ctx))
+        if not eligible:
+            return None
+
+        batch_sz = len(eligible)
+        candidates: list[tuple[str, Sequence[int], int, int, int, float, int]] = []
+        for req_id, state, limit in eligible:
+            if limit <= 0:
+                continue
+            tokens = state.token_ids
+            if len(tokens) < self._ngram.min_n + 1:
+                continue
+            misses = self._miss_streak.get(req_id, 0)
+            req_min_n = min(
+                self._ngram.max_n,
+                self._ngram.min_n + (misses // (2 if batch_sz >= 4 else 3)),
+            )
+            match_n, pos, agree, cons = self._ngram.match_indexed(
+                req_id,
+                tokens,
+                min_req_n=req_min_n,
+                max_k=min(max_k, limit),
+                single=(batch_sz == 1),
+            )
+            if pos >= 0:
+                candidates.append((req_id, tokens, limit, match_n, pos, agree, cons))
+            else:
+                self._miss_streak[req_id] = min(misses + 1, 10)
+
+        if not candidates:
+            return None
+
+        # Metal SDPA applies verify_window_q = max(draft_lens) + 1 across the batch.
+        if batch_sz >= 4:
+            strong = sum(1 for c in candidates if c[3] >= max(3, self._ngram.min_n))
+            if strong == 0 and len(candidates) < 2:
+                return None
+            active_frac = len(candidates) / batch_sz
+            if active_frac > 0.5:
+                k_cap = max(1, (max_k * 9) // 10) if max_k >= 6 else max_k
+            elif strong >= 2:
+                k_cap = max(1, (max_k * 3) // 5) if max_k >= 5 else max_k
+            else:
+                k_cap = max(1, max_k // 2)
+        elif batch_sz >= 2:
+            k_cap = min(max_k, max(4, (max_k * 4) // 5))
+        else:
+            k_cap = max_k
 
         req_ids: list[str] = []
         draft_token_ids: list[list[int]] = []
-        for (req_id, state, limit), draft in zip(drafting, drafts, strict=True):
-            if not draft:
-                if len(state.token_ids) >= self._ngram.min_n:
-                    self._record_miss(req_id)
-                continue
-            if len(draft) > limit:
-                draft = draft[:limit]
-            req_ids.append(req_id)
-            draft_token_ids.append(draft)
+        for req_id, tokens, limit, match_n, pos, agree, cons in candidates:
+            dyn_k = self._choose_k(req_id, match_n, agree, cons, k_cap)
+            k = min(dyn_k, limit, len(tokens) - pos)
+            if k > 0:
+                req_ids.append(req_id)
+                draft_token_ids.append(list(tokens[pos : pos + k]))
 
         if not req_ids:
             return None
-
         return DraftTokenIds(req_ids=req_ids, draft_token_ids=draft_token_ids)
 
-    def _update_throttle(self, ctx: ProposeContext) -> None:
+    def _choose_k(
+        self, req_id: str, match_n: int, agree: float, cons: int, k_cap: int
+    ) -> int:
+        streak = self._hit_streak.get(req_id, 0)
+        k = min(k_cap, match_n + 1 + streak)
+        if agree < 0.99:
+            k = min(k, 3)
+        elif cons < k:
+            k = max(cons, min(k, cons + 1))
+        return min(k_cap, max(1, k))
+
+    def _update_feedback(self, ctx: ProposeContext) -> None:
         for req_id in ctx.finished_req_ids:
+            self._ngram.clear(req_id)
             self._miss_streak.pop(req_id, None)
-            self._cooldown.pop(req_id, None)
+            self._hit_streak.pop(req_id, None)
 
         for segment, tokens in zip(
             ctx.decode_segments, ctx.decode_token_ids, strict=True
         ):
             if not segment.draft_token_ids:
                 continue
-            # Verification emits the accepted prefix plus one correction or bonus.
-            if len(tokens) > 1:
+            acc = len(tokens) - 1
+            if acc > 0:
                 self._miss_streak.pop(segment.req_id, None)
+                if acc >= max(2, len(segment.draft_token_ids) - 1):
+                    self._hit_streak[segment.req_id] = min(
+                        self._hit_streak.get(segment.req_id, 0) + 1, 6
+                    )
+                else:
+                    self._hit_streak[segment.req_id] = max(
+                        0, self._hit_streak.get(segment.req_id, 0) - 1
+                    )
             else:
-                self._record_miss(segment.req_id)
-
-    def _on_cooldown(self, req_id: str) -> bool:
-        remaining = self._cooldown.get(req_id, 0)
-        if remaining <= 0:
-            return False
-        if remaining == 1:
-            del self._cooldown[req_id]
-        else:
-            self._cooldown[req_id] = remaining - 1
-        return True
-
-    def _record_miss(self, req_id: str) -> None:
-        # Cap rather than reset so a retry miss returns straight to cooldown.
-        streak = min(self._miss_streak.get(req_id, 0) + 1, _MAX_CONSECUTIVE_MISSES)
-        self._miss_streak[req_id] = streak
-        if streak >= _MAX_CONSECUTIVE_MISSES:
-            self._cooldown[req_id] = _COOLDOWN_STEPS
+                self._hit_streak.pop(segment.req_id, None)
+                self._miss_streak[segment.req_id] = min(
+                    self._miss_streak.get(segment.req_id, 0) + 1, 10
+                )

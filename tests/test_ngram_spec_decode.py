@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -180,7 +179,7 @@ class TestNgramProposer:
         state = _request_state([1, 2, 3, 1, 2, 3, 1, 2])
         capped = _context(decode_reqs=[("r0", state)], draft_caps={"r0": 0})
 
-        for _ in range(ngram_mod._MAX_CONSECUTIVE_MISSES):
+        for _ in range(8):
             assert proposer.propose(capped) is None
 
         uncapped = _context(decode_reqs=[("r0", state)])
@@ -266,91 +265,46 @@ class TestNgramProposer:
         assert drafts.draft_token_ids == [[3], [9, 7, 8]]
 
 
-class TestNgramMissThrottle:
-    def test_cooldown_skips_scans_and_restarts_on_a_failed_retry(self) -> None:
-        proposer = _proposer()
-        miss = _context(decode_reqs=[("r", _request_state([7, 8, 9]))])
-        match = _context(decode_reqs=[("r", _request_state([1, 2, 3, 1, 2]))])
+class TestAdaptiveNgramPolicy:
+    def test_rejects_ambiguous_short_suffix_and_accepts_unique(self) -> None:
+        proposer = _proposer(prompt_lookup_min=2, prompt_lookup_max=4)
+        # Suffix [1, 2] precedes two conflicting continuations (7 and 8) -> rejected.
+        ambiguous = _request_state([1, 2, 7, 1, 2, 8, 1, 2])
+        assert proposer.propose(_context(decode_reqs=[("r0", ambiguous)])) is None
 
-        with patch.object(
-            proposer._ngram, "propose", wraps=proposer._ngram.propose
-        ) as lookup:
-            for _ in range(ngram_mod._MAX_CONSECUTIVE_MISSES):
-                assert proposer.propose(miss) is None
-            assert lookup.call_count == ngram_mod._MAX_CONSECUTIVE_MISSES
-
-            for retry in (miss, match):
-                lookup.reset_mock()
-                for _ in range(ngram_mod._COOLDOWN_STEPS):
-                    assert proposer.propose(match) is None
-                lookup.assert_not_called()
-                result = proposer.propose(retry)
-                lookup.assert_called_once()
-            assert result is not None
-
-    def test_only_verified_drafts_change_the_miss_streak(self) -> None:
-        proposer = _proposer()
-        ids = ["rejected", "plain", "partial", "unscheduled"]
-        miss = _context(
-            decode_reqs=[(req_id, _request_state([7, 8, 9])) for req_id in ids]
-        )
-        history = [1, 2, 3, 1, 2]
-        rows = [(req_id, _request_state(history)) for req_id in ids]
-        match = _context(decode_reqs=rows)
-
-        for _ in range(ngram_mod._MAX_CONSECUTIVE_MISSES - 1):
-            proposer.propose(miss)
-        drafts = proposer.propose(match)
+        # Unique continuation after [1, 2, 3] -> accepted.
+        unique = _request_state([1, 2, 3, 9, 4, 5, 1, 2, 3])
+        drafts = proposer.propose(_context(decode_reqs=[("r1", unique)]))
         assert drafts is not None
-        assert drafts.draft_token_ids == [[3, 1, 2]] * len(ids)
+        assert drafts.req_ids == ["r1"]
+        assert drafts.draft_token_ids == [[9, 4, 5]]
 
-        # The next draft width is zero, but this step still verified two rows.
-        emitted = {"rejected": [9], "plain": [8], "partial": [3, 9]}
-        decoded = [
-            (req_id, _request_state(history + tokens, generated_tokens=1 + len(tokens)))
-            for req_id, tokens in emitted.items()
-        ]
-        verified = _context(
-            decode_reqs=decoded,
-            request_states=dict(rows + decoded),
-            scheduled_drafts={"rejected": [3, 1, 2], "partial": [3, 1, 2]},
-            decode_token_ids=list(emitted.values()),
-            num_speculative_tokens=0,
-        )
-        assert proposer.propose(verified) is None
-        drafts = proposer.propose(match)
+    def test_rebuilds_index_cleanly_when_history_shrinks(self) -> None:
+        proposer = _proposer(prompt_lookup_min=2, prompt_lookup_max=3)
+        long_state = _request_state([1, 2, 3, 4, 5, 6, 1, 2, 3])
+        assert proposer.propose(_context(decode_reqs=[("r0", long_state)])) is not None
+
+        # Shorter replacement history must rebuild rather than read stale offsets.
+        short_state = _request_state([8, 9, 10, 8, 9])
+        drafts = proposer.propose(_context(decode_reqs=[("r0", short_state)]))
         assert drafts is not None
-        assert drafts.req_ids == ["plain", "partial", "unscheduled"]
+        assert drafts.draft_token_ids == [[10, 8, 9]]
 
-        # Only the partial acceptance earned a full window of retries.
-        for _ in range(ngram_mod._MAX_CONSECUTIVE_MISSES - 1):
-            proposer.propose(miss)
-        drafts = proposer.propose(_context(decode_reqs=rows[1:]))
-        assert drafts is not None
-        assert drafts.req_ids == ["partial"]
-
-    def test_short_history_does_not_trigger_cooldown(self) -> None:
-        proposer = _proposer(prompt_lookup_min=4, prompt_lookup_max=5)
-        short = _context(decode_reqs=[("r", _request_state([1, 2]))])
-        for _ in range(ngram_mod._MAX_CONSECUTIVE_MISSES):
-            assert proposer.propose(short) is None
-
-        state = _request_state([1, 2, 3, 4, 1, 2, 3, 4])
-        assert proposer.propose(_context(decode_reqs=[("r", state)])) is not None
-
-    def test_finished_id_clears_cooldown_even_when_drafting_is_disabled(self) -> None:
-        proposer = _proposer()
-        miss = _context(decode_reqs=[("r", _request_state([7, 8, 9]))])
-        for _ in range(ngram_mod._MAX_CONSECUTIVE_MISSES):
-            proposer.propose(miss)
-
-        rows = [("r", _request_state([1, 2, 3, 1, 2]))]
-        proposer.release_requests({"r"})
+    def test_batch_gate_skips_lone_weak_match_in_concurrent_batch(self) -> None:
+        proposer = _proposer(prompt_lookup_min=2, prompt_lookup_max=4)
+        weak = _request_state([1, 2, 9, 1, 2])
+        idle = [_request_state([10 + i, 20 + i, 30 + i]) for i in range(3)]
+        rows = [("r0", weak)] + [(f"r{i + 1}", s) for i, s in enumerate(idle)]
         assert proposer.propose(_context(decode_reqs=rows)) is None
 
-        reused = _context(
-            decode_reqs=rows, finished_req_ids={"r"}, num_speculative_tokens=0
-        )
-        assert proposer.propose(reused) is None
-        proposer.propose(miss)
-        assert proposer.propose(_context(decode_reqs=rows)) is not None
+    def test_finished_id_clears_index_and_streaks(self) -> None:
+        proposer = _proposer(prompt_lookup_min=2, prompt_lookup_max=3)
+        miss = _context(decode_reqs=[("r", _request_state([7, 8, 9]))])
+        for _ in range(4):
+            assert proposer.propose(miss) is None
+        assert "r" in proposer._miss_streak
+
+        cleanup = _context(finished_req_ids={"r"}, num_speculative_tokens=0)
+        assert proposer.propose(cleanup) is None
+        assert "r" not in proposer._miss_streak
+        assert "r" not in proposer._ngram._indices

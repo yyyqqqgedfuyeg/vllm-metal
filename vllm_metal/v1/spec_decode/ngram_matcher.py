@@ -1,31 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Longest-suffix n-gram lookup for prompt-lookup speculative decoding.
-
-Adapted from vLLM v0.33.0 ``vllm/v1/spec_decode/ngram_proposer.py``, which vLLM
-removed together with Model Runner V1 (vllm-project/vllm#63373). The KMP kernel
-is unchanged. The batch wrapper is reduced to what the Metal proposer uses: it
-matches every row it is given on the calling thread, which is what upstream's
-one-thread cap amounted to.
-
-Replace this copy once upstream provides a CPU-compatible matcher with the same
-matching rules and no GPU model runner dependency.
-"""
+"""Pure-stdlib incremental suffix matcher for MLX adaptive n-gram speculation."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-
-import numpy as np
-from numba import njit
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm.config import VllmConfig
 
+_MAX_BUCKET = 16
+
+
+class _SeqIndex:
+    """Bounded O(1)-per-step incremental suffix hash index for one request."""
+
+    __slots__ = ("indexed_len", "maps")
+
+    def __init__(self, max_n: int) -> None:
+        self.indexed_len = 0
+        self.maps: list[dict[tuple[int, ...], list[int]]] = [
+            {} for _ in range(max_n + 1)
+        ]
+
+    def update(self, tokens: Sequence[int], min_n: int, max_n: int) -> None:
+        limit = len(tokens) - 1
+        if limit + 1 < self.indexed_len:
+            # Rebuild safely after preemption or streaming history replacement.
+            self.indexed_len = 0
+            for bucket_map in self.maps:
+                bucket_map.clear()
+        start = max(min_n, self.indexed_len)
+        for end in range(start, limit + 1):
+            for n in range(min_n, min(max_n, end) + 1):
+                key = tuple(tokens[end - n : end])
+                bucket = self.maps[n].get(key)
+                if bucket is None:
+                    self.maps[n][key] = [end]
+                else:
+                    bucket.append(end)
+                    if len(bucket) > _MAX_BUCKET:
+                        del bucket[0]
+        if limit + 1 > self.indexed_len:
+            self.indexed_len = limit + 1
+
 
 class NgramMatcher:
+    """Zero-dependency suffix matcher with uniqueness/consensus disambiguation."""
+
     def __init__(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
         assert spec is not None
@@ -35,111 +58,90 @@ class NgramMatcher:
         self.max_n = spec.prompt_lookup_max
         # The engine can shrink max_model_len after memory profiling.
         self._model_config = vllm_config.model_config
-        # Compile the kernel now so the first decode step does not pay for it.
-        self.propose(1, [np.zeros(1, dtype=np.int32)])
+        self._indices: dict[str, _SeqIndex] = {}
+
+    def clear(self, req_id: str) -> None:
+        self._indices.pop(req_id, None)
+
+    def match_indexed(
+        self,
+        req_id: str,
+        token_ids: Sequence[int],
+        *,
+        min_req_n: int,
+        max_k: int,
+        single: bool,
+    ) -> tuple[int, int, float, int]:
+        """Return (match_n, pos, agree, consensus_len) or (0, -1, 0.0, 0)."""
+        total = len(token_ids)
+        avail_ctx = self._model_config.max_model_len - total
+        eff_k = min(max_k, avail_ctx)
+        if eff_k <= 0 or total < min_req_n + 1:
+            return 0, -1, 0.0, 0
+
+        idx = self._indices.get(req_id)
+        if idx is None:
+            idx = _SeqIndex(self.max_n)
+            self._indices[req_id] = idx
+        idx.update(token_ids, self.min_n, self.max_n)
+
+        for n in range(min(self.max_n, total - 1), min_req_n - 1, -1):
+            positions = idx.maps[n].get(tuple(token_ids[total - n : total]))
+            if not positions:
+                continue
+            if len(positions) == 1:
+                return n, positions[0], 1.0, eff_k
+
+            counts: dict[int, int] = {}
+            for p in positions:
+                tok = token_ids[p]
+                counts[tok] = counts.get(tok, 0) + 1
+            best_tok = max(
+                counts,
+                key=lambda t: (
+                    counts[t],
+                    max(p for p in positions if token_ids[p] == t),
+                ),
+            )
+            agree = counts[best_tok] / len(positions)
+            req_agree = 1.0 if n == 2 else (0.75 if (single or n >= 6) else 1.0)
+            if agree < req_agree:
+                return 0, -1, 0.0, 0
+
+            valid = [p for p in positions if token_ids[p] == best_tok]
+            chosen = next((p for p in reversed(valid) if total - p >= eff_k), valid[0])
+            cons = 1
+            limit = min(eff_k, min(total - p for p in valid))
+            while cons < limit and all(
+                token_ids[p + cons] == token_ids[chosen + cons] for p in valid
+            ):
+                cons += 1
+            return n, chosen, agree, max(cons, 2)
+        return 0, -1, 0.0, 0
 
     def propose(
         self,
         num_speculative_tokens: int,
-        token_ids_list: Sequence[Sequence[int] | np.ndarray],
+        token_ids_list: Sequence[Sequence[int]],
     ) -> list[list[int]]:
-        """Return up to ``num_speculative_tokens`` draft tokens for each sequence."""
-        return [
-            _find_longest_matched_ngram_and_propose_tokens(
-                np.asarray(token_ids, dtype=np.int32),
-                self.min_n,
-                self.max_n,
-                self._model_config.max_model_len,
-                num_speculative_tokens,
-            ).tolist()
-            for token_ids in token_ids_list
-        ]
-
-
-@njit
-def _find_longest_matched_ngram_and_propose_tokens(
-    origin_tokens: np.ndarray,
-    min_ngram: int,
-    max_ngram: int,
-    max_model_len: int,
-    k: int,
-) -> np.ndarray:
-    """Find the longest n-gram which matches the suffix of the given tokens
-    whose length is within [min_ngram, max_ngram] (inclusive).
-
-    If found, we will extract k right after the matched ngram.
-    """
-    # Do not generate draft tokens is context is shorter than minimum n-gram
-    total_token = origin_tokens.shape[0]
-    if total_token < min_ngram:
-        return np.empty((0,), dtype=origin_tokens.dtype)
-
-    # Do not generate draft tokens beyond the max model length.
-    k = min(k, max_model_len - total_token)
-    if k <= 0:
-        return np.empty((0,), dtype=origin_tokens.dtype)
-
-    # Flip tokens, and the goal become to find longest ngram
-    # on the rightmost position which matches the prefix with
-    # length [min_n, max_n] (inclusive).
-    tokens = origin_tokens[::-1]
-
-    # Longest prefix (not including itself) which is a suffix of
-    # the current position.
-    #   lps[i] = max{v, where tokens[0:v] == tokens[i+1-v:i+1]}
-    #
-    # As ngram is capped by max_ngram to save memory, we only need to
-    # store lps for the first max_ngram prefix.
-    lps = np.zeros(max_ngram, dtype=np.int32)
-
-    longest_ngram = 0
-    position = 0
-
-    # lps[0] always equal to 0, we start with index 1
-    prev_lps = 0
-    i = 1
-    while i < total_token:
-        # tokens[:prev_lps] is the longest prefix as a suffix of tokens[:i]
-        if tokens[prev_lps] == tokens[i]:
-            # Token match: tokens[:prev_lps+1] is the longest prefix as
-            # a suffix of tokens[:i+1]
-            prev_lps += 1
-            # Check if we found a longer valid ngram.
-            #
-            # Update position when longest_ngram matched prev_lps,
-            # as we want to get the target n-gram of the earliest position
-            # in the original tokens (i.e.
-            # latest position in the reversed tokens)
-            if prev_lps >= longest_ngram:
-                longest_ngram = prev_lps
-                position = i
-            if i < max_ngram:
-                # Store LPS for the first max_ngram prefix
-                lps[i] = prev_lps
-            if prev_lps == max_ngram:
-                # When prev_lps reached max_ngram, update prev_lps
-                # to lps[max_ngram-1] to avoid matching ngram
-                # longer than max_ngram
-                prev_lps = lps[max_ngram - 1]
-            i += 1
-        elif prev_lps != 0:
-            # Token mismatch: try the second-longest prefix
-            # among all suffix of tokens[:i],
-            # which is the longest prefix of tokens[:prev_lps]
-            prev_lps = lps[prev_lps - 1]
-        else:
-            # Token mismatch, and no more prefix (except empty string)
-            # as a suffix of tokens[:i]
-            i += 1
-
-    if longest_ngram < min_ngram:
-        # No valid ngram is found
-        return np.empty((0,), dtype=origin_tokens.dtype)
-
-    # Flip the position back, so in origin_tokens,
-    # origin_tokens[total_token-1-position:total_token-1-position+longest_ngram]
-    # is the matched ngram, so we should start drafting tokens from
-    # total_token-1-position+longest_ngram
-    start_position = total_token - 1 - position + longest_ngram
-    k = min(k, total_token - start_position)
-    return origin_tokens[start_position : start_position + k]
+        """Stateless longest-suffix lookup returning up to k tokens per sequence."""
+        results: list[list[int]] = []
+        for raw in token_ids_list:
+            tokens = raw if isinstance(raw, list) else list(raw)
+            total = len(tokens)
+            k = min(num_speculative_tokens, self._model_config.max_model_len - total)
+            if k <= 0 or total < self.min_n + 1:
+                results.append([])
+                continue
+            draft: list[int] = []
+            for n in range(min(self.max_n, total - 1), self.min_n - 1, -1):
+                suffix = tokens[total - n : total]
+                for pos in range(0, total - n):
+                    if tokens[pos : pos + n] == suffix:
+                        start = pos + n
+                        draft = tokens[start : start + min(k, total - start)]
+                        break
+                if draft:
+                    break
+            results.append(draft)
+        return results
